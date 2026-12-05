@@ -1,0 +1,312 @@
+// ==UserScript==
+// @name         Embedded Video Finder V4 - HLS
+// @namespace    video-finder-v4
+// @version      4.0
+// @description  Detect direct video/HLS sources and provide safe HLS playlist/segment inspection
+// @match        *://*/*
+// @grant        none
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const found = new Map();
+
+    function abs(url, base = location.href) {
+        try { return new URL(url, base).href; } catch { return null; }
+    }
+
+    function typeOf(url) {
+        if (!url) return 'Unknown';
+        if (url.startsWith('blob:')) return 'Blob / MSE';
+        if (/\.m3u8(?:[?#]|$)/i.test(url)) return 'HLS (.m3u8)';
+        if (/\.mpd(?:[?#]|$)/i.test(url)) return 'DASH (.mpd)';
+        if (/\.(mp4|m4v)(?:[?#]|$)/i.test(url)) return 'MP4';
+        if (/\.webm(?:[?#]|$)/i.test(url)) return 'WebM';
+        return 'Media';
+    }
+
+    function add(url, source = '') {
+        if (!url || typeof url !== 'string' || url.startsWith('data:')) return;
+        const u = abs(url);
+        if (!u) return;
+        const key = u.startsWith('blob:') ? `blob:${location.href}:${u}` : u;
+        found.set(key, { url: u, type: typeOf(u), source });
+    }
+
+    function scan() {
+        document.querySelectorAll('video, audio').forEach(el => {
+            add(el.currentSrc, 'currentSrc');
+            add(el.src, el.tagName.toLowerCase());
+            el.querySelectorAll('source[src]').forEach(s => add(s.src, 'source'));
+        });
+
+        try {
+            performance.getEntriesByType('resource').forEach(e => {
+                if (/\.(m3u8|mpd|mp4|m4v|webm|mov)(?:[?#]|$)/i.test(e.name))
+                    add(e.name, 'network resource');
+            });
+        } catch {}
+
+        document.querySelectorAll('iframe[src]').forEach(f => {
+            add(f.src, 'iframe');
+        });
+    }
+
+    scan();
+    setInterval(scan, 5000);
+
+    new MutationObserver(scan).observe(document.documentElement, {
+        childList: true, subtree: true, attributes: true,
+        attributeFilter: ['src']
+    });
+
+    // ---------- HLS inspector ----------
+    async function inspectHLS(url) {
+        const response = await fetch(url, {
+            credentials: 'include',
+            cache: 'no-store'
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const text = await response.text();
+
+        const lines = text.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+        const variants = [];
+        const segments = [];
+
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+
+            if (line.startsWith('#EXT-X-STREAM-INF')) {
+                const next = lines[i + 1];
+                if (next && !next.startsWith('#')) {
+                    variants.push({
+                        info: line,
+                        url: abs(next, url)
+                    });
+                }
+            }
+
+            if (!line.startsWith('#') &&
+                /\.(ts|m4s|mp4|aac)(?:[?#]|$)/i.test(line)) {
+                segments.push(abs(line, url));
+            }
+        }
+
+        return {
+            isMaster: variants.length > 0,
+            variants,
+            segments,
+            text
+        };
+    }
+
+    function saveText(filename, text) {
+        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }
+
+    // ---------- UI ----------
+    const button = document.createElement('button');
+    button.textContent = '🎬 Videos';
+
+    button.style.cssText = `
+        position:fixed;right:15px;top:20px;z-index:2147483647;
+        padding:11px 16px;border:0;border-radius:13px;
+        background:#111;color:#fff;font:600 14px -apple-system,BlinkMacSystemFont,sans-serif;
+        box-shadow:0 4px 18px rgba(0,0,0,.3);
+    `;
+
+    document.documentElement.appendChild(button);
+
+    function btn(text, bg, fn) {
+        const b = document.createElement('button');
+        b.textContent = text;
+        b.style.cssText = `
+            border:0;border-radius:8px;padding:7px 10px;margin:0 6px 6px 0;
+            background:${bg};color:#fff;font:600 12px -apple-system,BlinkMacSystemFont,sans-serif;
+        `;
+        b.onclick = fn;
+        return b;
+    }
+
+    async function hlsDetails(item, card) {
+        try {
+            const data = await inspectHLS(item.url);
+
+            let detail = card.querySelector('.hls-detail');
+            if (detail) detail.remove();
+
+            detail = document.createElement('div');
+            detail.className = 'hls-detail';
+
+            detail.style.cssText = `
+                margin-top:8px;padding:10px;border-radius:9px;
+                background:#fff;font-size:12px;line-height:1.4;
+            `;
+
+            if (data.isMaster) {
+                detail.innerHTML =
+                    `<b>Master playlist</b><br>${data.variants.length} quality variant(s) found.`;
+
+                data.variants.forEach((v, i) => {
+                    const row = document.createElement('div');
+                    row.style.marginTop = '7px';
+
+                    const label = document.createElement('div');
+                    label.textContent = `Variant ${i + 1}`;
+
+                    const copy = btn('Copy', '#777', async () => {
+                        await navigator.clipboard.writeText(v.url);
+                        copy.textContent = 'Copied';
+                        setTimeout(() => copy.textContent = 'Copy', 1000);
+                    });
+
+                    row.append(label, copy);
+                    detail.appendChild(row);
+                });
+
+            } else {
+                detail.innerHTML =
+                    `<b>Media playlist</b><br>${data.segments.length} segment URL(s) found.`;
+            }
+
+            const exportBtn = btn(
+                'Save Playlist',
+                '#555',
+                () => saveText('playlist.m3u8', data.text)
+            );
+
+            detail.appendChild(exportBtn);
+            card.appendChild(detail);
+
+        } catch (e) {
+            alert(
+                'HLS playlist could not be read from the userscript context. ' +
+                'The server may require special headers, cookies, CORS permission, ' +
+                'or another protected delivery mechanism.'
+            );
+        }
+    }
+
+    function openPanel() {
+        scan();
+
+        const old = document.getElementById('vf4-panel');
+        if (old) old.remove();
+
+        const panel = document.createElement('div');
+        panel.id = 'vf4-panel';
+
+        panel.style.cssText = `
+            position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);
+            width:min(92vw,560px);max-height:78vh;overflow:auto;
+            z-index:2147483647;background:#fff;color:#111;border-radius:20px;
+            padding:20px;box-shadow:0 15px 50px rgba(0,0,0,.45);
+            font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+        `;
+
+        const title = document.createElement('div');
+        title.textContent = `Videos Found: ${found.size}`;
+        title.style.cssText = 'font-size:24px;font-weight:800;margin-bottom:7px;';
+        panel.appendChild(title);
+
+        const note = document.createElement('div');
+        note.textContent = 'Play the video first, then tap Scan Again.';
+        note.style.cssText = 'font-size:13px;color:#666;margin-bottom:14px;';
+        panel.appendChild(note);
+
+        if (!found.size) {
+            const empty = document.createElement('div');
+            empty.textContent = 'No exposed media URL found.';
+            empty.style.cssText = 'padding:14px;background:#f1f1f3;border-radius:12px;color:#666;';
+            panel.appendChild(empty);
+        }
+
+        let n = 1;
+
+        found.forEach(item => {
+            const card = document.createElement('div');
+            card.style.cssText = `
+                background:#f1f1f3;border-radius:12px;padding:12px;margin-bottom:10px;
+            `;
+
+            const heading = document.createElement('div');
+            heading.textContent = `${n++}. ${item.type}`;
+            heading.style.cssText = 'font-weight:700;font-size:15px;margin-bottom:6px;';
+
+            const source = document.createElement('div');
+            source.textContent = `Source: ${item.source}`;
+            source.style.cssText = 'font-size:11px;color:#777;margin-bottom:6px;';
+
+            const url = document.createElement('div');
+            url.textContent = item.url.length > 220
+                ? item.url.substring(0,220) + '…'
+                : item.url;
+            url.style.cssText = 'font-size:11px;color:#555;word-break:break-all;margin-bottom:9px;';
+
+            card.append(heading, source, url);
+
+            const row = document.createElement('div');
+
+            const copy = btn('Copy URL', '#777', async () => {
+                try {
+                    await navigator.clipboard.writeText(item.url);
+                    copy.textContent = 'Copied';
+                    setTimeout(() => copy.textContent = 'Copy URL', 1000);
+                } catch {
+                    prompt('Copy URL:', item.url);
+                }
+            });
+
+            row.appendChild(copy);
+
+            if (item.type === 'HLS (.m3u8)') {
+                const inspect = btn('Inspect HLS', '#007aff', () => {
+                    hlsDetails(item, card);
+                });
+                row.appendChild(inspect);
+            } else if (!item.url.startsWith('blob:') && item.type !== 'Player iframe') {
+                const download = btn('Download', '#007aff', () => {
+                    const a = document.createElement('a');
+                    a.href = item.url;
+                    a.download = '';
+                    a.target = '_blank';
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                });
+                row.appendChild(download);
+            }
+
+            card.appendChild(row);
+            panel.appendChild(card);
+        });
+
+        const scanAgain = btn('Scan Again', '#111', () => {
+            panel.remove();
+            scan();
+            setTimeout(openPanel, 250);
+        });
+        scanAgain.style.width = '100%';
+        panel.appendChild(scanAgain);
+
+        const close = btn('Close', '#888', () => panel.remove());
+        close.style.width = '100%';
+        panel.appendChild(close);
+
+        document.documentElement.appendChild(panel);
+    }
+
+    button.onclick = openPanel;
+})();
